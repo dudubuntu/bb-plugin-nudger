@@ -100,13 +100,15 @@ export function ContinuationBanner() {
   // `data-lg-dock-ui`: Liquid Glass (community plugin) folds composer cards into tap-to-open pills on phones.
   // This line is the composer's own status, not a card, so it uses Liquid Glass's own-UI marker to stay in place.
   return <div className="nudger-cb" data-state={counting ? "countdown" : status.state} data-lg-dock-ui="">
-    <span className="nudger-cb-bar" aria-hidden="true"><span style={{ transform: `scaleX(${fraction})` }} /></span>
-    <button type="button" className="nudger-cb-toggle" aria-pressed={on} aria-label={on ? COPY.toggleOn : COPY.toggleOff}
-      title={on ? COPY.toggleOn : COPY.toggleOff} disabled={busy}
-      onClick={() => { void change(() => rpc.call("nudger_continuation_toggle_v1", { threadId, enabled: !on })); }}>
-      <Eye />
-    </button>
-    <LineSwap shown={shown} />
+    <span className="nudger-cb-main">
+      <span className="nudger-cb-bar" aria-hidden="true"><span style={{ transform: `scaleX(${fraction})` }} /></span>
+      <button type="button" className="nudger-cb-toggle" aria-pressed={on} aria-label={on ? COPY.toggleOn : COPY.toggleOff}
+        title={on ? COPY.toggleOn : COPY.toggleOff} disabled={busy}
+        onClick={() => { void change(() => rpc.call("nudger_continuation_toggle_v1", { threadId, enabled: !on })); }}>
+        <Eye />
+      </button>
+      <LineSwap shown={shown} />
+    </span>
     <span className="nudger-cb-sr" role="status" aria-live="polite">{announced && <LineText line={announced} />}</span>
     {counting && !nudging && <button type="button" className="nudger-cb-cancel" disabled={busy}
       onClick={() => { void change(() => rpc.call("nudger_continuation_cancel_v1", { threadId })); }}>{COPY.cancel}</button>}
