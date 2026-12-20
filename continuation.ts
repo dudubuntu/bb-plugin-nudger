@@ -19,6 +19,8 @@ const LOG_LIMIT = 200;
 export const LOG_FLUSH_MS = 30_000;
 const NUDGE_KEY = "continuation.nudge.";
 const OFF_KEY = "continuation.off.";
+/** Threads the operator explicitly turned on, as opposed to the default-on policy every thread gets. */
+const ON_KEY = "continuation.on.";
 const LOG_KEY = "continuation.log";
 const SENT_KEY = "continuation.sentCounts";
 export const SCHEDULED_REASON = "Continuation scheduled; admission checked at send time";
@@ -64,6 +66,8 @@ export interface Continuation {
   start(): Promise<void>;
   /** Auto-continue is on for every thread unless turned off; nothing is on until persisted state has loaded. */
   enabled(threadId: string): boolean;
+  /** Whether the operator explicitly turned this thread on (the composer eye or `bb nudger continuation <id> on`), beyond the default-on policy. */
+  explicitlyOn(threadId: string): boolean;
   /** Persists the thread's toggle; turning it off cancels its pending nudge. */
   setEnabled(threadId: string, enabled: boolean): Promise<void>;
   /**
@@ -142,6 +146,8 @@ export function createContinuation(options: ContinuationOptions): Continuation {
   const setTimer = options.setTimer ?? defaultSetTimer;
   const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const off = new Set<string>();
+  /** Threads the operator turned on explicitly; subthreads are judged only when listed here or by policy. */
+  const explicitlyOnThreads = new Set<string>();
   // Threads toggled before persisted state loaded; their live choice wins over the stored one.
   const toggledEarly = new Set<string>();
   /** Each thread's most recent nudge, in any state. */
@@ -177,6 +183,9 @@ export function createContinuation(options: ContinuationOptions): Continuation {
   }
   function enabled(threadId: string): boolean {
     return loaded && !off.has(threadId);
+  }
+  function explicitlyOn(threadId: string): boolean {
+    return explicitlyOnThreads.has(threadId);
   }
   // Set for the duration of one synchronous decide() call so transitions record what caused them.
   let dispatching: DispatchShape | undefined;
@@ -310,6 +319,10 @@ export function createContinuation(options: ContinuationOptions): Continuation {
         const threadId = key.slice(OFF_KEY.length);
         if (!toggledEarly.has(threadId) && z.boolean().optional().parse(await retainedValue(bb.storage.kv, key))) off.add(threadId);
       }
+      for (const key of await retainedKeys(bb.storage.kv, ON_KEY)) {
+        const threadId = key.slice(ON_KEY.length);
+        if (z.boolean().optional().parse(await retainedValue(bb.storage.kv, key))) explicitlyOnThreads.add(threadId);
+      }
       // Unreadable logs are not evidence; start a fresh one.
       const parsedLog = logSchema.optional().safeParse(await bb.storage.kv.get(LOG_KEY));
       const storedLog = parsedLog.success ? parsedLog.data ?? [] : [];
@@ -342,8 +355,12 @@ export function createContinuation(options: ContinuationOptions): Continuation {
       await writes;
     },
     enabled,
+    explicitlyOn,
     async setEnabled(threadId, next) {
       if (!loaded) toggledEarly.add(threadId);
+      // An explicit choice is remembered apart from the default-on policy, so a subthread is judged only when someone turned it on.
+      if (next) explicitlyOnThreads.add(threadId); else explicitlyOnThreads.delete(threadId);
+      write(() => kv.set(`${ON_KEY}${threadId}`, next));
       if (next === !off.has(threadId)) {
         write(() => kv.set(`${OFF_KEY}${threadId}`, !next));
         await writes;

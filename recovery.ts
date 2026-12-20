@@ -59,7 +59,9 @@ export interface RecoveryServiceOptions {
   reportBlocker(blocker: RecoveryBlocker): Promise<void>;
   onChange?(): void;
   /** Automatic continuation: classified 'continue' endings of threads it has on are scheduled; others are recorded as suppressed. */
-  continuation?: Pick<Continuation, "enabled" | "schedule" | "cancel" | "latest" | "streak">;
+  continuation?: Pick<Continuation, "enabled" | "explicitlyOn" | "schedule" | "cancel" | "latest" | "streak">;
+  /** Whether subthreads are judged at all; a thread the operator explicitly turned on is judged regardless. */
+  nudgeChildThreads?(): boolean;
 }
 
 const classificationSchema = z.enum(["continue", "finished", "blocker", "permission", "uncertainty"]);
@@ -131,6 +133,8 @@ export function createRecoveryService(options: RecoveryServiceOptions): Recovery
   const stoppedThreads = new Set<string>();
   const rearmedAt = new Map<string, number>();
   const latestThreads = new Map<string, { thread: ObservedThread; version: number }>();
+  // Whether each subthread is judged at all, keyed by the facts it depends on so a thread update or a toggle recomputes it.
+  const judgedCache = new Map<string, { updatedAt: number; explicit: boolean; childPolicy: boolean; judged: boolean }>();
   const liveBaselines = new Map<string, { thread: ObservedThread; rows: Promise<ThreadEventRow[] | null>; window: ClassificationWindow }>();
   const jobs = new Map<string, ClassificationJob>();
   const records: RecoveryRecord[] = [];
@@ -434,11 +438,25 @@ export function createRecoveryService(options: RecoveryServiceOptions): Recovery
     const latest = latestThreads.get(thread.id)?.thread;
     return latest && latest.updatedAt >= thread.updatedAt ? latest : thread;
   }
+  /**
+   * Whether a thread is judged at all. A subthread is skipped by default; the policy or the thread's
+   * explicit toggle opts it in. Cached per thread and recomputed when the thread, the toggle or the policy changes.
+   */
+  function judged(thread: ObservedThread): boolean {
+    if (thread.parentThreadId === null) return true;
+    const explicit = options.continuation?.explicitlyOn(thread.id) ?? false;
+    const childPolicy = options.nudgeChildThreads?.() ?? false;
+    const cached = judgedCache.get(thread.id);
+    if (cached && cached.updatedAt === thread.updatedAt && cached.explicit === explicit && cached.childPolicy === childPolicy) return cached.judged;
+    const value = explicit || childPolicy;
+    judgedCache.set(thread.id, { updatedAt: thread.updatedAt, explicit, childPolicy, judged: value });
+    return value;
+  }
   async function exclusion(thread: ObservedThread): Promise<string | null> {
     if (thread.deletedAt !== null) return "deleted";
     if (thread.archivedAt !== null) return "archived";
     if (thread.visibility !== "visible") return "hidden";
-    if (thread.parentThreadId !== null) return "child";
+    if (thread.parentThreadId !== null && !judged(thread)) return "child";
     if (!identitiesKnown) return "role identities unavailable";
     if (ownedThreads.has(thread.id) || thread.originPluginId === bb.pluginId) return "orchestrator identity";
     try {
@@ -727,7 +745,7 @@ export function createRecoveryService(options: RecoveryServiceOptions): Recovery
     noteRunningWork(thread);
     if (thread.archivedAt !== null || thread.deletedAt !== null) {
       cancelClassifications(GATE.archived, "Thread archived or deleted", thread.id);
-      inventory.delete(thread.id); cursors.delete(thread.id); liveBaselines.delete(thread.id); tracker.forget(thread.id); return;
+      inventory.delete(thread.id); cursors.delete(thread.id); liveBaselines.delete(thread.id); tracker.forget(thread.id); judgedCache.delete(thread.id); return;
     }
     inventory.set(thread.id, { id: thread.id, projectId: thread.projectId, title: thread.title ?? thread.titleFallback,
       status: thread.status, hostId: inventory.get(thread.id)?.hostId ?? null,
@@ -857,6 +875,12 @@ export function createRecoveryService(options: RecoveryServiceOptions): Recovery
           const window = { epoch: classificationEpoch, paused };
           const committed = remember(thread, true);
           if (thread.status === "stopping") options.continuation?.cancel(thread.id, CANCEL_REASON.stopping);
+          if (!judged(committed)) {
+            // Not judged: keep only the in-memory bookkeeping its root waits on, then leave before
+            // the mutation lane, storage and SDK reads. This handler fires for every thread event.
+            noteRunningWork(committed);
+            return;
+          }
           const known = cursors.get(thread.id);
           if (activeWake && hasActiveExecutionSignal(committed) && identitiesKnown && !known?.runId && !known?.maintenance && !liveBaselines.has(thread.id)) {
             const rows = exclusion(committed).then(excluded => excluded || disposed ? null : readBaseline(committed))

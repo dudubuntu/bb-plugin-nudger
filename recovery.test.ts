@@ -41,7 +41,7 @@ function judgment(classification: FinalMessageJudgment["classification"]): Final
 function deferred<T>() {
   return Promise.withResolvers<T>();
 }
-function fixture(count = 1, classify: FinalMessageClassifier["classify"] = async () => judgment("continue"), withContinuation = false) {
+function fixture(count = 1, classify: FinalMessageClassifier["classify"] = async () => judgment("continue"), withContinuation = false, nudgeChildThreads: () => boolean = () => false) {
   const threads = Array.from({ length: count }, (_, index) => ({ ...makeThreadResponse({ id: `thread-${index}`, projectId: "project", status: "active" }), environmentHostId: "host" }));
   const history = new Map(threads.map(thread => [thread.id, [turn(thread.id, `run-${thread.id}`, 1)]]));
   const metadata = new Map<string, { role?: string }>();
@@ -84,7 +84,7 @@ function fixture(count = 1, classify: FinalMessageClassifier["classify"] = async
   let service: RecoveryService;
   const continuationSends: Array<Record<string, unknown>> = [];
   const continuation: Continuation | null = withContinuation ? createContinuation({ bb, cursor: threadId => service.cursor(threadId), onChange: threadId => service.noteNudge(threadId) }) : null;
-  service = createRecoveryService({ bb, controlThreadIds: emptyControls,
+  service = createRecoveryService({ bb, controlThreadIds: emptyControls, nudgeChildThreads,
     detector: { id: "fixture", classify: async (text, options) => { classified.push(text); signals.push(options?.signal); return classify(text, options); } },
     reportBlocker: async blocker => { reports.push(blocker); },
     onChange: () => { for (const waiter of waiters) waiter(); },
@@ -1068,4 +1068,47 @@ test("an unchanged pause setting is not written again", async t => {
   await h.service.setPaused(true);
   await h.service.setPaused(false);
   assert.deepEqual(writes, ["recovery.paused", "recovery.paused"]);
+});
+
+test("a subthread event is dropped before the mutation lane, storage and SDK reads", async t => {
+  const h = fixture(2); t.after(() => h.service.dispose());
+  await h.service.start();
+  const parent = h.threads[0]!, child = h.threads[1]!;
+  child.parentThreadId = parent.id;
+  child.updatedAt++;
+  const reads = h.reads.length;
+  const writes: string[] = [];
+  const kv = h.bb.storage.kv;
+  const set = kv.set.bind(kv);
+  kv.set = async (key, value) => { writes.push(key); await set(key, value); };
+  await h.harness.emitThreadEvent("experimental_thread.events", { thread: child, sequence: 1 });
+  assert.equal(h.reads.length, reads);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(h.counts(), { classifications: 0, sends: 0 });
+});
+
+test("a subthread is judged only when the policy or its explicit toggle turns it on, and the cached decision follows both", async t => {
+  let policy = false;
+  const h = fixture(2, undefined, true, () => policy); t.after(() => { h.continuation!.dispose(); return h.service.dispose(); });
+  const parent = h.threads[0]!, child = h.threads[1]!;
+  child.parentThreadId = parent.id;
+  await h.continuation!.start(); await h.service.start();
+  child.updatedAt++;
+  const childReads = () => h.reads.filter(read => read.threadId === child.id).length;
+  const before = childReads();
+  await h.harness.emitThreadEvent("experimental_thread.events", { thread: child, sequence: 1 });
+  assert.equal(childReads(), before, "skipped by default");
+  // Same updatedAt, policy changed: the cache is keyed on its inputs, so the decision is recomputed.
+  policy = true;
+  await h.harness.emitThreadEvent("experimental_thread.events", { thread: child, sequence: 2 });
+  assert.ok(childReads() > before, "judged once the policy allows subthreads");
+  policy = false;
+  await h.continuation!.setEnabled(child.id, true);
+  const afterPolicyOff = childReads();
+  await h.harness.emitThreadEvent("experimental_thread.events", { thread: child, sequence: 3 });
+  assert.ok(childReads() > afterPolicyOff, "judged while explicitly on");
+  await h.continuation!.setEnabled(child.id, false);
+  const afterExplicitOff = childReads();
+  await h.harness.emitThreadEvent("experimental_thread.events", { thread: child, sequence: 4 });
+  assert.equal(childReads(), afterExplicitOff, "skipped again once the explicit toggle is off");
 });

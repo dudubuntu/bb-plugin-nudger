@@ -45,6 +45,8 @@ export default function plugin(bb: BbPluginApi) {
     enabled: { type: "boolean", label: "Automatic continuation", description: "Send \"please continue\" when Jev judges that an agent stopped with work left. Off: Nudger checks nothing and sends nothing.", default: true },
     detector: { type: "select", label: "Judge", options: ["none", "jev"], experimental_optionLabels: { none: "Off", jev: "Jev" }, default: "none",
       description: "Jev reads only the last reply of a thread that stopped. Saving a key sets this to Jev." },
+    nudgeChildThreads: { type: "boolean", label: "Nudge subthreads", default: false,
+      description: "Subthreads (threads started by another thread, workflow steps and worker nodes) are not judged or nudged. Turn this on to judge all of them, or use the eye in one thread's composer to judge just that one." },
   });
   const peer = createHeadquartersPeer(bb, signal);
   let recovery: RecoveryService | null = null;
@@ -56,6 +58,8 @@ export default function plugin(bb: BbPluginApi) {
   let configurationError: string | null = null;
   let configuredSignature: string | null = null;
   let settingsRevision = 0;
+  // Kept in sync by configure(); recovery reads it synchronously from every thread event.
+  let nudgeChildThreads = false;
   let changes: Promise<unknown> = Promise.resolve();
   let closing: Promise<void> | null = null;
   let publishTimer: NodeJS.Timeout | undefined;
@@ -130,6 +134,7 @@ export default function plugin(bb: BbPluginApi) {
     const config = await settings.get();
     if (revision !== settingsRevision) return;
     signal.throwIfAborted();
+    nudgeChildThreads = config.nudgeChildThreads ?? false;
     const key = config.typesafeApiKey ?? "";
     const fingerprint = key ? keyFingerprint(key) : null;
     let state = await bb.storage.kv.get<KeyState>(KEY_STATE_KEY) ?? EMPTY_KEY_STATE;
@@ -186,7 +191,7 @@ export default function plugin(bb: BbPluginApi) {
     continuation = createContinuation({ bb, cursor: threadId => recovery?.cursor(threadId) ?? null,
       paused: () => initializing || !operational || (recovery?.status().paused ?? true),
       onChange: threadId => { recovery?.noteNudge(threadId); if (!signal.aborted) bb.realtime.publish("nudger-continuation-changed-v1", { threadId }); } });
-    recovery = createRecoveryService({ bb, controlThreadIds: peer.currentControls, detector: null, continuation,
+    recovery = createRecoveryService({ bb, controlThreadIds: peer.currentControls, detector: null, continuation, nudgeChildThreads: () => nudgeChildThreads,
       reportBlocker: async blocker => { blockers.set(blocker.threadId, blocker); changed(); }, onChange: changed });
     await continuation.start();
     await recovery.start();
